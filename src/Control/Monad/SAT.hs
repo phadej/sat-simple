@@ -70,22 +70,28 @@ import qualified MiniSat
 -------------------------------------------------------------------------------
 
 -- | Satisfiability monad.
-newtype SAT s a = SAT_ { unSAT :: MiniSat.Solver -> Lit s -> IORef (Definitions s) -> IO a }
+newtype SAT s a = SAT_ { unSAT :: Env s -> IO a }
   deriving Functor
 
--- The SAT monad environment consists of
+-- | The SAT monad environment consists of
 -- * A solver instance
 -- * A literal constraint to be true.
 -- * A map of asserted definitions, to dedup these for 'addDefinitions' and 'addProp' calls.
 --   (we don't dedup clauses though - it's up to the solver).
+data Env s = Env
+    { envSolver  :: !MiniSat.Solver
+    , envTrueLit :: !(Lit s)
+    , envDefs    :: !(IORef (Definitions s))
+    }
 
 type role SAT nominal representational
 
-pattern SAT :: forall s a. (MiniSat.Solver -> Lit s -> IORef (Definitions s) -> IO a) -> SAT s a
+pattern SAT :: forall s a. (Env s -> IO a) -> SAT s a
 pattern SAT m <- SAT_ m
   where SAT m = SAT_ (oneShot m)
 {-# COMPLETE SAT #-}
 
+-- | A map from conjuction of literals to an equivalent literal.
 type Definitions s = Map (Set (Lit s)) (Lit s)
 
 -- | Unsatisfiable exception.
@@ -105,19 +111,19 @@ data SATPanic = SATPanic
 instance Exception SATPanic
 
 instance Applicative (SAT s) where
-    pure x = SAT (\_ _ _ -> pure x)
-    SAT f <*> SAT x = SAT (\s t r -> f s t r <*> x s t r)
+    pure x = SAT (\_ -> pure x)
+    SAT f <*> SAT x = SAT (\env -> f env <*> x env)
 
 instance Monad (SAT s) where
-    m >>= k = SAT $ \s t r -> do
-        x <- unSAT m s t r
-        unSAT (k x) s t r
+    m >>= k = SAT $ \env -> do
+        x <- unSAT m env
+        unSAT (k x) env
 
 instance MonadIO (SAT s) where
-    liftIO m = SAT (\_ _ _ -> m)
+    liftIO m = SAT (\_ -> m)
 
 instance MonadUnliftIO (SAT s) where
-    withRunInIO kont = SAT $ \s t r -> kont (\(SAT m) -> m s t r)
+    withRunInIO kont = SAT $ \env -> kont (\(SAT m) -> m env)
 
 -- | Run 'SAT' computation.
 runSAT :: (forall s. SAT s a) -> IO a
@@ -125,7 +131,7 @@ runSAT (SAT f) = MiniSat.withNewSolverAsync $ \s -> do
     t <- MiniSat.newLit s
     add_clause s [L t]
     r <- newIORef Map.empty
-    f s (L t) r
+    f (Env s (L t) r)
 
 -- | Run 'SAT' computation. Return 'Nothing' if 'UnsatException' is thrown.
 runSATMaybe :: (forall s. SAT s a) -> IO (Maybe a)
@@ -168,8 +174,8 @@ instance Neg (Lit s) where
 
 -- | Create fresh literal.
 newLit :: SAT s (Lit s)
-newLit = SAT $ \s _t _r -> do
-    l <- MiniSat.newLit s
+newLit = SAT $ \env -> do
+    l <- MiniSat.newLit (envSolver env)
     return (L l)
 
 -------------------------------------------------------------------------------
@@ -335,7 +341,7 @@ addDisjDefinition x ys = addConjDefinition (neg x) (fmap neg ys)
 --
 addProp :: Prop s -> SAT s ()
 addProp PTrue  = return ()
-addProp PFalse = SAT $ \s t _ -> add_clause s [neg t]
+addProp PFalse = SAT $ \env -> add_clause (envSolver env) [neg (envTrueLit env)]
 addProp (P p)  = add_prop p
 
 -- | Add definition of 'Prop'. The resulting literal is equivalent to the argument 'Prop'.
@@ -347,11 +353,11 @@ addDefinition (P p)  = addDefinition1 p
 
 -- | True literal.
 trueLit :: SAT s (Lit s)
-trueLit = SAT $ \_s t _ -> return t
+trueLit = SAT $ \env -> return (envTrueLit env)
 
 -- | False literal
 falseLit :: SAT s (Lit s)
-falseLit = SAT $ \_s t _ -> return (neg t)
+falseLit = SAT $ \env -> return (neg (envTrueLit env))
 
 addDefinition1 :: Prop1 s -> SAT s (Lit s)
 addDefinition1 = tseitin1
@@ -362,7 +368,10 @@ add_definition ps
     | Set.null ps
     = trueLit
 
-add_definition ps = SAT $ \s _ defsRef -> do
+add_definition ps = SAT $ \env -> do
+    let defsRef = envDefs env
+    let s = envSolver env
+
     defs <- readIORef defsRef
     case Map.lookup ps defs of
         Just d -> return d
@@ -423,13 +432,13 @@ tseitinA (PANnd xs) = do
 
 -- | Add a clause to the solver.
 addClause :: [Lit s] -> SAT s ()
-addClause ls = SAT $ \s _t _r -> add_clause s ls
+addClause ls = SAT $ \env -> add_clause (envSolver env) ls
 
 add_clause :: MiniSat.Solver -> [Lit s] -> IO ()
 add_clause s ls = do
     -- putStrLn $ "add_clause " ++ show ls
     ok <- MiniSat.addClause s (map unL ls)
-    unless ok $ throwIO UnsatException
+    unless ok $ throwIO $ UnsatException
 
 -- | At least one -constraint.
 --
@@ -528,17 +537,17 @@ assertAllEqual (l:ls) = forM_ (Set.fromList ls) $ \l' -> assertEqual l l'
 
 -- | Search without returning a model.
 solve_ :: SAT s ()
-solve_ = SAT $ \s _t _r -> do
-    ok <- MiniSat.solve s []
-    unless ok $ throwIO UnsatException
+solve_ = SAT $ \env -> do
+    ok <- MiniSat.solve (envSolver env) []
+    unless ok $ throwIO $ UnsatException
 
 -- | Search and return a model.
 solve :: Traversable model => model (Lit s) -> SAT s (model Bool)
-solve model = SAT $ \s _t _r -> do
-    ok <- MiniSat.solve s []
-    unless ok $ throwIO UnsatException
+solve model = SAT $ \env -> do
+    ok <- MiniSat.solve (envSolver env) []
+    unless ok $ throwIO $ UnsatException
 
-    traverse (getSym s) model
+    traverse (getSym (envSolver env)) model
   where
     getSym :: MiniSat.Solver -> Lit s -> IO Bool
     getSym s (L l) = do
@@ -555,14 +564,15 @@ solve model = SAT $ \s _t _r -> do
 --
 -- @since 0.1.1.0
 solveAssuming_ :: NonEmpty (Lit s) -> SAT s Bool
-solveAssuming_ ass = SAT $ \s _t _r -> do
-    MiniSat.solve s (coerce (NE.toList ass))
+solveAssuming_ ass = SAT $ \env -> do
+    MiniSat.solve (envSolver env) (coerce (NE.toList ass))
 
 -- | Search with assumptions and return a model. Doesn't abort on unsat.
 --
 -- @since 0.1.1.0
 solveAssuming :: Traversable model => model (Lit s) -> NonEmpty (Lit s) -> SAT s (Maybe (model Bool))
-solveAssuming model ass = SAT $ \s _t _r -> do
+solveAssuming model ass = SAT $ \env -> do
+    let s = envSolver env
     ok <- MiniSat.solve s (coerce (NE.toList ass))
     if ok
     then Just <$> traverse (getSym s) model
@@ -581,9 +591,9 @@ solveAssuming model ass = SAT $ \s _t _r -> do
 
 -- | Removes already satisfied clauses.
 simplify :: SAT s ()
-simplify = SAT $ \s _t _r -> do
-    ok <- MiniSat.simplify s
-    unless ok $ throwIO UnsatException
+simplify = SAT $ \env -> do
+    ok <- MiniSat.simplify (envSolver env)
+    unless ok $ throwIO $ UnsatException
 
 -------------------------------------------------------------------------------
 -- Statistics
@@ -591,16 +601,16 @@ simplify = SAT $ \s _t _r -> do
 
 -- | The current number of variables.
 numberOfVariables :: SAT s Int
-numberOfVariables = SAT $ \s _t _r -> MiniSat.minisat_num_vars s
+numberOfVariables = SAT $ \env -> MiniSat.minisat_num_vars (envSolver env)
 
 -- | The current number of original clauses.
 numberOfClauses :: SAT s Int
-numberOfClauses = SAT $ \s _t _r -> MiniSat.minisat_num_clauses s
+numberOfClauses = SAT $ \env -> MiniSat.minisat_num_clauses (envSolver env)
 
 -- | The current number of learnt clauses.
 numberOfLearnts :: SAT s Int
-numberOfLearnts = SAT $ \s _t _r -> MiniSat.minisat_num_learnts s
+numberOfLearnts = SAT $ \env -> MiniSat.minisat_num_learnts (envSolver env)
 
 -- | The current number of conflicts.
 numberOfConflicts :: SAT s Int
-numberOfConflicts = SAT $ \s _t _r -> MiniSat.minisat_num_conflicts s
+numberOfConflicts = SAT $ \env -> MiniSat.minisat_num_conflicts (envSolver env)
